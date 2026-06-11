@@ -61,6 +61,129 @@ def ship_type_label(code):
 
 
 # ----------------------------------------------------------------------------
+# Trip reconstruction — fill gaps so a broken capture still gives a trace
+# ----------------------------------------------------------------------------
+import math
+
+# A gap bigger than this (minutes) between two captures is treated as
+# "missing data" and gets an interpolated great-circle fill.
+GAP_THRESHOLD_MIN = 10
+# Vessels rarely exceed this; segments implying more are flagged as suspect
+# (e.g. AIS spoofing, MMSI reuse, or a teleport from a bad fix).
+MAX_PLAUSIBLE_KN = 50
+
+
+def haversine_nm(lat1, lon1, lat2, lon2):
+    """Great-circle distance in nautical miles."""
+    r = 3440.065  # Earth radius in nautical miles
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlmb = math.radians(lon2 - lon1)
+    a = (math.sin(dphi / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dlmb / 2) ** 2)
+    return 2 * r * math.asin(min(1, math.sqrt(a)))
+
+
+def slerp_point(lat1, lon1, lat2, lon2, f):
+    """Point a fraction f (0..1) along the great circle between two coords."""
+    p1, l1 = math.radians(lat1), math.radians(lon1)
+    p2, l2 = math.radians(lat2), math.radians(lon2)
+    d = 2 * math.asin(math.sqrt(
+        math.sin((p2 - p1) / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin((l2 - l1) / 2) ** 2))
+    if d == 0:
+        return lat1, lon1
+    a = math.sin((1 - f) * d) / math.sin(d)
+    b = math.sin(f * d) / math.sin(d)
+    x = a * math.cos(p1) * math.cos(l1) + b * math.cos(p2) * math.cos(l2)
+    y = a * math.cos(p1) * math.sin(l1) + b * math.cos(p2) * math.sin(l2)
+    z = a * math.sin(p1) + b * math.sin(p2)
+    return (math.degrees(math.atan2(z, math.sqrt(x * x + y * y))),
+            math.degrees(math.atan2(y, x)))
+
+
+def reconstruct_trip(route: pd.DataFrame):
+    """
+    Take a vessel's captured points (ts, lat, lon, sog, ...) and rebuild a
+    continuous trip. Where consecutive captures are far apart in time, insert
+    interpolated great-circle points so the trace never breaks.
+
+    Returns (trace_df, stats) where trace_df has an `estimated` flag
+    (False = real capture, True = filled gap) and stats summarises the trip.
+    """
+    if route.empty:
+        return pd.DataFrame(), {}
+
+    route = route.reset_index(drop=True).copy()
+    route["t"] = pd.to_datetime(route["ts"], utc=True, errors="coerce")
+
+    rows = []
+    total_nm = est_nm = 0.0
+    gaps = []  # list of dicts describing each missing-data stretch
+
+    for i in range(len(route)):
+        cur = route.iloc[i]
+        if i == 0:
+            rows.append({"lat": cur["lat"], "lon": cur["lon"], "ts": cur["ts"],
+                         "sog": cur.get("sog"), "estimated": False})
+            continue
+
+        prev = route.iloc[i - 1]
+        seg_nm = haversine_nm(prev["lat"], prev["lon"], cur["lat"], cur["lon"])
+        total_nm += seg_nm
+
+        dt_min = ((cur["t"] - prev["t"]).total_seconds() / 60
+                  if pd.notna(cur["t"]) and pd.notna(prev["t"]) else 0)
+        implied_kn = (seg_nm / (dt_min / 60)) if dt_min > 0 else 0
+
+        if dt_min > GAP_THRESHOLD_MIN:
+            # Missing data → fill the gap with great-circle points
+            n_fill = min(40, max(2, int(dt_min // 5)))
+            for k in range(1, n_fill):
+                f = k / n_fill
+                la, lo = slerp_point(prev["lat"], prev["lon"],
+                                     cur["lat"], cur["lon"], f)
+                gap_ts = (prev["t"] + (cur["t"] - prev["t"]) * f
+                          if pd.notna(prev["t"]) else None)
+                rows.append({
+                    "lat": la, "lon": lo,
+                    "ts": gap_ts.strftime("%Y-%m-%d %H:%M:%S") if gap_ts is not None else "",
+                    "sog": None, "estimated": True})
+            est_nm += seg_nm
+            gaps.append({
+                "from": prev["ts"], "to": cur["ts"],
+                "gap_min": round(dt_min, 1), "distance_nm": round(seg_nm, 1),
+                "implied_kn": round(implied_kn, 1),
+                "suspect": implied_kn > MAX_PLAUSIBLE_KN})
+
+        rows.append({"lat": cur["lat"], "lon": cur["lon"], "ts": cur["ts"],
+                     "sog": cur.get("sog"), "estimated": False})
+
+    trace = pd.DataFrame(rows)
+
+    t0, t1 = route["t"].iloc[0], route["t"].iloc[-1]
+    dur_h = ((t1 - t0).total_seconds() / 3600
+             if pd.notna(t0) and pd.notna(t1) else 0)
+
+    stats = {
+        "captures": len(route),
+        "filled_points": int(trace["estimated"].sum()),
+        "total_nm": round(total_nm, 1),
+        "estimated_nm": round(est_nm, 1),
+        "real_nm": round(total_nm - est_nm, 1),
+        "duration_h": round(dur_h, 1),
+        "avg_kn": round(total_nm / dur_h, 1) if dur_h > 0 else 0,
+        "max_kn": round(float(route["sog"].max())
+                        if "sog" in route and route["sog"].notna().any() else 0, 1),
+        "gaps": gaps,
+        "n_gaps": len(gaps),
+        "coverage": (round(100 * (total_nm - est_nm) / total_nm)
+                     if total_nm > 0 else 100),
+    }
+    return trace, stats
+
+
+# ----------------------------------------------------------------------------
 # Database
 # ----------------------------------------------------------------------------
 def init_db():
@@ -91,6 +214,14 @@ def q(sql, params=()):
         return pd.read_sql_query(sql, conn, params=params)
     finally:
         conn.close()
+
+
+def vessels_missing_static():
+    """Return MMSI list of vessels without port/destination data yet."""
+    missing = q("""SELECT DISTINCT p.mmsi FROM positions p
+                   LEFT JOIN static s ON s.mmsi = p.mmsi
+                   WHERE s.mmsi IS NULL LIMIT 50""")
+    return missing["mmsi"].tolist() if not missing.empty else []
 
 
 # ----------------------------------------------------------------------------
@@ -254,6 +385,32 @@ with st.sidebar:
     auto = st.toggle("Auto-refresh map (10 s)", value=True)
     trail_n = st.slider("Vessels with route trails on map", 5, 100, 25,
                         help="Trails are drawn for the most-recently-seen vessels (and always for a searched vessel).")
+    fill_gaps = st.toggle("Fill missing data (estimate trip)", value=True,
+                          help="When captures are far apart, draw an estimated "
+                               "great-circle path so the route trace stays continuous.")
+
+    st.divider()
+    st.header("💾 Backup & restore")
+    st.caption("Save your collected data to a file, or load a previous backup. "
+               "Useful if the app restarts or you want to keep a snapshot.")
+    try:
+        with open(DB_PATH, "rb") as f:
+            st.download_button("⬇️ Save data snapshot (.db)", f.read(),
+                               file_name=f"vesselwatch_{datetime.now():%Y%m%d_%H%M}.db",
+                               use_container_width=True)
+    except FileNotFoundError:
+        st.caption("No data yet — start collecting first.")
+
+    restore = st.file_uploader("⬆️ Restore from a snapshot", type=["db"],
+                               help="Replaces current data with the uploaded backup.")
+    if restore is not None:
+        if st.button("Confirm restore (overwrites current)", type="primary",
+                     use_container_width=True):
+            stop_collector()
+            with open(DB_PATH, "wb") as f:
+                f.write(restore.getbuffer())
+            st.success("Snapshot restored. Reloading…")
+            st.rerun()
 
 
 # ---------------- Main: search + map + details ----------------
@@ -261,7 +418,9 @@ with st.sidebar:
 def dashboard():
     latest = q("""
         SELECT p.mmsi, p.ship_name, p.lat, p.lon, p.sog, p.cog, p.ts,
-               s.destination, s.eta, s.ship_type
+               COALESCE(s.destination, '') AS destination,
+               COALESCE(s.eta, '') AS eta,
+               s.ship_type
         FROM positions p
         JOIN (SELECT mmsi, MAX(ts) ts FROM positions GROUP BY mmsi) m
           ON p.mmsi = m.mmsi AND p.ts = m.ts
@@ -272,9 +431,20 @@ def dashboard():
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Vessels tracked", f"{len(latest):,}")
     m2.metric("Positions recorded", f"{int(total_pos):,}")
-    m3.metric("With destination (port)", f"{latest['destination'].fillna('').str.len().gt(0).sum():,}")
+    with_port = latest['destination'].fillna('').str.len().gt(0).sum()
+    m3.metric("With destination (port)", f"{with_port:,}")
     started = collector_state()["started"]
     m4.metric("Collecting since", started.strftime("%H:%M UTC") if started else "—")
+
+    # Show help text if many vessels are still missing port data
+    missing_port_count = len(latest) - with_port
+    if missing_port_count > 0 and len(latest) > 0:
+        pct = 100 * with_port / len(latest)
+        st.info(
+            f"**Ports loading:** {pct:.0f}% of tracked vessels have destination data. "
+            f"AIS static messages arrive slowly (~1/hr per ship). Keep collecting to fill in the rest. "
+            f"({missing_port_count} still waiting for their first static message)"
+        )
 
     # ---- Search box ----
     sc1, sc2 = st.columns([2, 1])
@@ -326,6 +496,39 @@ def dashboard():
                 get_width="width", width_units="pixels",
             ))
 
+        # Reconstructed trip overlay for the selected vessel:
+        # real segments solid amber, estimated (gap-filled) segments dashed grey
+        sel_trace = pd.DataFrame()
+        sel_stats = {}
+        if selected and fill_gaps:
+            sel_route = q("SELECT ts, lat, lon, sog, cog FROM positions "
+                          "WHERE mmsi=? ORDER BY ts", (selected,))
+            sel_trace, sel_stats = reconstruct_trip(sel_route)
+            if not sel_trace.empty:
+                real_path, est_path = [], []
+                for i in range(1, len(sel_trace)):
+                    a, b = sel_trace.iloc[i - 1], sel_trace.iloc[i]
+                    seg = [[a["lon"], a["lat"]], [b["lon"], b["lat"]]]
+                    if b["estimated"] or a["estimated"]:
+                        est_path.append({"path": seg})
+                    else:
+                        real_path.append({"path": seg})
+                if est_path:
+                    layers.append(pdk.Layer(
+                        "PathLayer", est_path, get_path="path",
+                        get_color=[150, 160, 180, 160], get_width=2.5,
+                        width_units="pixels", get_dash_array=[6, 4],
+                        dash_justified=True, extensions=[]))
+                # estimated points as small hollow markers
+                est_pts = sel_trace[sel_trace["estimated"]]
+                if not est_pts.empty:
+                    layers.append(pdk.Layer(
+                        "ScatterplotLayer", est_pts,
+                        get_position=["lon", "lat"],
+                        get_fill_color=[150, 160, 180, 120],
+                        get_radius=1500, radius_min_pixels=1.5,
+                        radius_max_pixels=4))
+
         if selected:
             v = latest[latest["mmsi"] == selected].iloc[0]
             view = pdk.ViewState(latitude=v["lat"], longitude=v["lon"], zoom=6)
@@ -346,7 +549,8 @@ def dashboard():
         st.subheader(f"⛴️ {info['ship_name'] or 'Unnamed'} — MMSI {selected}")
 
         d1, d2, d3, d4 = st.columns(4)
-        d1.metric("Destination (port)", info["destination"] or "Not broadcast")
+        dest_label = info["destination"] if info["destination"] else "⏳ Still loading…"
+        d1.metric("Destination (port)", dest_label)
         d2.metric("ETA (MM-DD HH:MM)", info["eta"] or "—")
         d3.metric("Type", ship_type_label(info["ship_type"]))
         d4.metric("Speed", f"{info['sog'] or 0:.1f} kn")
@@ -369,11 +573,55 @@ def dashboard():
                     "sog": "Speed (kn)", "cog": "Course (°)"}),
                     use_container_width=True, hide_index=True)
 
-        st.download_button(
-            "⬇️ Export this vessel's route (CSV)",
+        # ---- Trip reconstruction (gap-filling) ----
+        trace, stats = reconstruct_trip(route)
+        if stats:
+            st.markdown("#### 🧭 Trip reconstruction")
+            if stats["n_gaps"] == 0:
+                st.success("No data gaps — this route is built entirely from real captures.")
+            else:
+                st.warning(
+                    f"Found **{stats['n_gaps']} gap(s)** in the captures. "
+                    f"Filled with **{stats['filled_points']} estimated points** "
+                    f"(grey dashed line on the map) so the trace stays continuous.")
+
+            g1, g2, g3, g4 = st.columns(4)
+            g1.metric("Total distance", f"{stats['total_nm']:,} nm",
+                      help="Sum of great-circle hops along the whole trip.")
+            g2.metric("Real vs estimated",
+                      f"{stats['coverage']:.0f}% real",
+                      delta=f"{stats['estimated_nm']:,} nm filled",
+                      delta_color="off")
+            g3.metric("Duration", f"{stats['duration_h']:,} h")
+            g4.metric("Avg / max speed",
+                      f"{stats['avg_kn']} / {stats['max_kn']} kn")
+
+            if stats["gaps"]:
+                with st.expander(f"⚠️ Missing-data gaps ({stats['n_gaps']})"):
+                    gdf = pd.DataFrame(stats["gaps"]).rename(columns={
+                        "from": "Last seen (UTC)", "to": "Next seen (UTC)",
+                        "gap_min": "Gap (min)", "distance_nm": "Distance (nm)",
+                        "implied_kn": "Implied speed (kn)",
+                        "suspect": "⚠ Suspect"})
+                    st.dataframe(gdf, use_container_width=True, hide_index=True)
+                    if gdf["⚠ Suspect"].any():
+                        st.caption("⚠ Suspect = implied speed is unrealistically "
+                                   "high (>50 kn), so the estimated path between "
+                                   "those points may not reflect the true route.")
+
+        c_exp1, c_exp2 = st.columns(2)
+        c_exp1.download_button(
+            "⬇️ Export captured route (CSV)",
             route.assign(mmsi=selected, ship_name=info["ship_name"]).to_csv(index=False),
             file_name=f"route_{info['ship_name'] or selected}_{datetime.now():%Y%m%d_%H%M}.csv",
-            mime="text/csv", type="primary")
+            mime="text/csv", type="primary", use_container_width=True)
+        if not trace.empty:
+            c_exp2.download_button(
+                "⬇️ Export reconstructed trip (CSV, with estimated points)",
+                trace.assign(mmsi=selected, ship_name=info["ship_name"]).to_csv(index=False),
+                file_name=f"trip_filled_{info['ship_name'] or selected}_{datetime.now():%Y%m%d_%H%M}.csv",
+                mime="text/csv", use_container_width=True,
+                help="Real captures + interpolated gap-fill points, flagged in the 'estimated' column.")
 
     # ---- Fleet table + global export ----
     st.subheader("📡 All tracked vessels")
